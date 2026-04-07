@@ -1,0 +1,261 @@
+version: '3.8'
+
+services:
+  # Apache Kafka in KRaft mode (no ZooKeeper)
+  kafka:
+    image: apache/kafka:3.7.0
+    container_name: intellilog-kafka
+    ports:
+      - "9092:9092"
+      - "9093:9093"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_LOG_RETENTION_HOURS: 168
+      CLUSTER_ID: 'MkU3OEVBNTcwNTJENDM2Qk'
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    networks:
+      - intellilog-network
+
+  # Kafka topic initialization
+  kafka-init:
+    image: apache/kafka:3.7.0
+    container_name: intellilog-kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command: |
+      "
+      echo 'Creating Kafka topics...'
+      /opt/kafka/bin/kafka-topics.sh --create --if-not-exists --bootstrap-server kafka:9092 --replication-factor 1 --partitions 3 --topic logs.raw
+      /opt/kafka/bin/kafka-topics.sh --create --if-not-exists --bootstrap-server kafka:9092 --replication-factor 1 --partitions 3 --topic logs.processed
+      /opt/kafka/bin/kafka-topics.sh --create --if-not-exists --bootstrap-server kafka:9092 --replication-factor 1 --partitions 1 --topic anomalies.detected
+      /opt/kafka/bin/kafka-topics.sh --create --if-not-exists --bootstrap-server kafka:9092 --replication-factor 1 --partitions 1 --topic alerts.outbound
+      echo 'Topics created successfully!'
+      /opt/kafka/bin/kafka-topics.sh --list --bootstrap-server kafka:9092
+      "
+    networks:
+      - intellilog-network
+
+  # PostgreSQL with TimescaleDB
+  db:
+    image: timescale/timescaledb:latest-pg15
+    container_name: intellilog-db
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: intellilog
+      POSTGRES_PASSWORD: intellilog
+      POSTGRES_DB: intellilog
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./backend/migrations/init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U intellilog"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - intellilog-network
+
+  # Redis for caching and deduplication
+  redis:
+    image: redis:7-alpine
+    container_name: intellilog-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - intellilog-network
+
+  # FastAPI Backend
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: intellilog-backend
+    ports:
+      - "8000:8000"
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+      - DATABASE_URL=postgresql://intellilog:intellilog@db:5432/intellilog
+      - REDIS_URL=redis://redis:6379/0
+      - ANOMALY_THRESHOLD=0.7
+      - MODEL_RETRAIN_INTERVAL=3600
+      - PYTHONUNBUFFERED=1
+    depends_on:
+      kafka:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./backend:/app
+      - model_data:/app/models
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - intellilog-network
+
+  # Kafka Log Consumer/Processor
+  log-processor:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: intellilog-processor
+    command: python -m consumers.log_processor
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+      - DATABASE_URL=postgresql://intellilog:intellilog@db:5432/intellilog
+      - REDIS_URL=redis://redis:6379/0
+      - ANOMALY_THRESHOLD=0.7
+      - PYTHONUNBUFFERED=1
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./backend:/app
+      - model_data:/app/models
+    networks:
+      - intellilog-network
+
+  # Anomaly Detection Service
+  anomaly-detector:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: intellilog-anomaly
+    command: python -m consumers.anomaly_detector
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+      - DATABASE_URL=postgresql://intellilog:intellilog@db:5432/intellilog
+      - REDIS_URL=redis://redis:6379/0
+      - ANOMALY_THRESHOLD=0.7
+      - PYTHONUNBUFFERED=1
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./backend:/app
+      - model_data:/app/models
+    networks:
+      - intellilog-network
+
+  # Alert Service
+  alerting:
+    build:
+      context: ./alerting
+      dockerfile: Dockerfile
+    container_name: intellilog-alerting
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+      - DATABASE_URL=postgresql://intellilog:intellilog@db:5432/intellilog
+      - REDIS_URL=redis://redis:6379/0
+      - SMTP_HOST=mailhog
+      - SMTP_PORT=1025
+      - ALERT_FROM_EMAIL=alerts@intellilog.local
+      - ALERT_COOLDOWN_SECONDS=300
+      - PYTHONUNBUFFERED=1
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./alerting:/app
+    networks:
+      - intellilog-network
+
+  # MailHog for local email testing
+  mailhog:
+    image: mailhog/mailhog:latest
+    container_name: intellilog-mailhog
+    ports:
+      - "1025:1025"
+      - "8025:8025"
+    networks:
+      - intellilog-network
+
+  # React Frontend
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: intellilog-frontend
+    ports:
+      - "3000:3000"
+    environment:
+      - VITE_API_URL=http://localhost:8000
+    depends_on:
+      - backend
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    networks:
+      - intellilog-network
+
+  # Log Generator (for demo/testing)
+  log-generator:
+    build:
+      context: ./scripts
+      dockerfile: Dockerfile.generator
+    container_name: intellilog-generator
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+      - GENERATION_RATE=10
+      - ANOMALY_PROBABILITY=0.05
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    profiles:
+      - demo
+    networks:
+      - intellilog-network
+
+volumes:
+  kafka_data:
+  postgres_data:
+  redis_data:
+  model_data:
+
+networks:
+  intellilog-network:
+    driver: bridge

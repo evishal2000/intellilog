@@ -1,0 +1,19 @@
+# Kafka
+aiokafka==0.10.0
+
+# Database
+asyncpg==0.29.0
+
+# Redis
+redis==5.0.1
+
+# Email
+aiosmtplib==3.0.1
+
+# Settings
+pydantic==2.6.1
+pydantic-settings==2.1.0
+
+# Logging
+structlog==24.1.0
+python-json-logger==2.0.7
